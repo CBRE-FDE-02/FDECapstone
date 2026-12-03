@@ -1,16 +1,30 @@
-"""Streamlit dashboard for the Day 01 maintenance triage lens."""
+"""Streamlit dashboard for the Day 02 maintenance triage lens."""
 
+import os
 import logging
+import re
+import sys
+from pathlib import Path
+
+# Support both Streamlit launch forms from outside the project root.
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 import streamlit as st
-from pydantic import ValidationError
 
-from app.services.triage_analyzer import (
-    MaintenanceAnalysisError,
-    analyze_maintenance_request,
+from app.config import DEFAULT_OPENAI_MODEL, get_settings
+from app.exceptions import (
+    ConfigurationError,
+    InvalidRequestError,
+    LLMRefusalError,
+    LLMServiceError,
 )
+from app.prompts.triage_prompts import PROMPT_VERSION
+from app.services.triage_analyzer import analyze_maintenance_request
 
 logger = logging.getLogger(__name__)
+_API_KEY_PATTERN = re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b")
 
 SCENARIOS = {
     "🔥 Recurring HVAC Outage (Meridian)": (
@@ -49,8 +63,51 @@ def _render_info_card(label: str, value: str | None) -> None:
         st.text(value if value else "Not provided")
 
 
+def _render_system_status() -> None:
+    with st.expander("System & Telemetry Status"):
+        try:
+            settings = get_settings()
+        except ConfigurationError:
+            st.error(
+                "AI configuration is incomplete or invalid. Set a valid "
+                "OPENAI_API_KEY in the project .env file to enable analysis."
+            )
+            model = os.getenv("OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
+            max_retries = os.getenv("OPENAI_MAX_RETRIES", "3")
+        else:
+            model = settings.openai_model
+            max_retries = str(settings.max_retries)
+
+        st.text(f"OPENAI_MODEL: {model or '(empty)'}")
+        st.text(f"PROMPT_VERSION: {PROMPT_VERSION}")
+        st.text(f"MAX_RETRIES: {max_retries or '(empty)'}")
+
+        log_path = PROJECT_ROOT / "logs" / "reiq.log"
+        try:
+            log_lines = log_path.read_text(encoding="utf-8").splitlines()[-5:]
+        except FileNotFoundError:
+            log_lines = []
+        except (OSError, UnicodeError) as exc:
+            logger.warning(
+                "Unable to read application log; error_type=%s",
+                type(exc).__name__,
+            )
+            st.warning("Unable to read the application log.")
+        else:
+            if log_lines:
+                st.code(
+                    "\n".join(
+                        _API_KEY_PATTERN.sub("[REDACTED API KEY]", line)
+                        for line in log_lines
+                    ),
+                    language="text",
+                )
+            else:
+                st.caption("No application log entries yet.")
+
+
 st.set_page_config(
-    page_title="RE-IQ | Smart Maintenance Triage Lens (Day 01)",
+    page_title="RE-IQ | Smart Maintenance Triage Lens (Day 02)",
     page_icon="🏢",
     layout="wide",
 )
@@ -73,8 +130,9 @@ with st.sidebar:
             on_click=_load_scenario,
             args=(scenario_text,),
         )
+    _render_system_status()
 
-st.title("RE-IQ | Smart Maintenance Triage Lens (Day 01)")
+st.title("RE-IQ | Smart Maintenance Triage Lens (Day 02)")
 st.markdown(
     "AI extracts structured facts from incoming tickets. Human managers and "
     "deterministic rules will handle dispatch in later days; this Day 01 lens "
@@ -105,13 +163,26 @@ if submitted:
                 st.session_state["maintenance_request_text"]
             )
             st.session_state["analysis_run_id"] += 1
-        except ValidationError:
+        except InvalidRequestError:
             st.error(
-                "The request must contain non-blank text and be no longer "
-                "than 4,000 characters."
+                "Enter a valid maintenance request containing no more than "
+                "4,000 characters."
             )
-        except (MaintenanceAnalysisError, ValueError) as exc:
-            st.error(str(exc))
+        except ConfigurationError:
+            st.error(
+                "AI analysis is not configured. Set a valid OPENAI_API_KEY "
+                "in the project .env file."
+            )
+        except LLMRefusalError:
+            st.error(
+                "The AI model could not provide an analysis for this request. "
+                "Review the request and try again."
+            )
+        except LLMServiceError:
+            st.error(
+                "The AI analysis service is temporarily unavailable. "
+                "Please try again later."
+            )
         except Exception as exc:
             logger.error(
                 "Dashboard analysis failed; error_type=%s",
